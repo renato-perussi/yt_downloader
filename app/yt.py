@@ -34,6 +34,13 @@ class VideoNotFoundError(LookupError):
     """
 
 
+class BotCheckError(Exception):
+    """YouTube bot challenge (``Sign in to confirm you're not a bot``).
+
+    It is an IP/network-level block, not an age gate: fail fast, no retry.
+    """
+
+
 _SHORT_HOSTS = ("youtu.be", "www.youtu.be")
 
 _SAFE_NAME = re.compile(r"[^A-Za-z0-9-_ ]+")
@@ -235,6 +242,14 @@ def get_info(url: str) -> dict:
             break
         except YoutubeDLError as e:
             msg = str(e).lower()
+            # Check the bot challenge before the age gate: its message also
+            # starts with "Sign in to confirm...", so a generic "sign in" match
+            # would mislabel an IP block as age restriction.
+            if "not a bot" in msg:
+                raise BotCheckError(
+                    "YouTube bloqueou a requisição (verificação anti-bot). "
+                    "Tente novamente mais tarde ou use outra rede."
+                ) from e
             retryable = ("429" in msg or "too many requests" in msg) or (
                 "timed out" in msg or "timeout" in msg or "unable to download" in msg
             )
@@ -245,7 +260,7 @@ def get_info(url: str) -> dict:
                 raise VideoNotFoundError("Vídeo indisponível ou removido") from e
             if "removed" in msg or "no video formats found" in msg:
                 raise VideoNotFoundError("Vídeo indisponível ou removido") from e
-            if "sign in" in msg or "confirm your age" in msg or "age-restricted" in msg:
+            if "confirm your age" in msg or "age-restricted" in msg:
                 raise PermissionError("Vídeo com restrição de idade/login") from e
             if retryable and attempt < 2:
                 if not TESTING:

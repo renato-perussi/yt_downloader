@@ -204,6 +204,52 @@ def test_get_info_maps_age_restricted_to_permission_error(monkeypatch):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
 
 
+def test_get_info_maps_bot_check_to_bot_check_error(monkeypatch):
+    """Bot challenge must not be reported as age restriction.
+
+    The YouTube message starts with "Sign in to confirm..." too, so a generic
+    "sign in" match would mislabel an IP/rede block as age restriction.
+    """
+    monkeypatch.setattr(
+        "yt_dlp.YoutubeDL",
+        _fake_ydl_raising(
+            yt_dlp.utils.DownloadError(
+                "ERROR: [youtube] x: Sign in to confirm you're not a bot. "
+                "This helps protect our community."
+            )
+        ),
+    )
+    with pytest.raises(yt.BotCheckError):
+        yt.get_info("https://www.youtube.com/watch?v=abc123")
+    assert not issubclass(yt.BotCheckError, PermissionError)
+
+
+def test_get_info_bot_check_is_not_retried(monkeypatch):
+    """Bot check is an IP-level block: fail fast, single extraction attempt."""
+    calls = []
+
+    class FakeYDL:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download=False):
+            calls.append(url)
+            raise yt_dlp.utils.DownloadError(
+                "ERROR: [youtube] x: Sign in to confirm you're not a bot."
+            )
+
+    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
+    with pytest.raises(yt.BotCheckError):
+        yt.get_info("https://www.youtube.com/watch?v=abc123")
+    assert len(calls) == 1
+
+
 def test_get_info_maps_extractor_error_without_escaping(monkeypatch):
     """ExtractorError NÃO é subclasse de DownloadError: precisa ser mapeado também."""
     assert not issubclass(yt_dlp.utils.ExtractorError, yt_dlp.utils.DownloadError)

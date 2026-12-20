@@ -103,6 +103,7 @@ def test_info_rejects_bad_url():
         (yt.VideoNotFoundError("Vídeo privado"), 404),
         (yt.VideoNotFoundError("Vídeo indisponível"), 404),
         (PermissionError("Restrição de idade"), 451),
+        (yt.BotCheckError("YouTube bloqueou a requisição (verificação anti-bot)."), 503),
         (ConnectionError("Falha de rede"), 502),
         (RuntimeError("ffmpeg não encontrado"), 500),
         (KeyError("bug interno"), 500),  # LookupError genérico vira 500
@@ -111,6 +112,7 @@ def test_info_rejects_bad_url():
         "video-not-found-private",
         "video-not-found-unavailable",
         "age-restricted",
+        "bot-check",
         "connection-error",
         "runtime-error",
         "keyerror-bug",
@@ -124,6 +126,23 @@ def test_info_error_mapping(monkeypatch, exception, expected_status):
     r = client.get("/api/info", params={"url": "https://www.youtube.com/watch?v=abc12345678"})
     assert r.status_code == expected_status
     assert "detail" in r.json()
+
+
+def test_info_bot_check_returns_503_with_retry_after(monkeypatch):
+    """Bot challenge: 503 + Retry-After with a message that is not age-related."""
+
+    def fake_get_info(url):
+        raise yt.BotCheckError(
+            "YouTube bloqueou a requisição (verificação anti-bot). "
+            "Tente novamente mais tarde ou use outra rede."
+        )
+
+    monkeypatch.setattr(yt, "get_info", fake_get_info)
+    r = client.get("/api/info", params={"url": "https://www.youtube.com/watch?v=abc12345678"})
+    assert r.status_code == 503
+    assert "anti-bot" in r.json()["detail"]
+    assert "idade" not in r.json()["detail"].lower()
+    assert r.headers.get("Retry-After")
 
 
 def test_info_passes_validated_url_to_get_info(monkeypatch):

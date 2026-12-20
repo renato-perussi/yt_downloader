@@ -3,7 +3,7 @@
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED)
 ![yt-dlp](https://img.shields.io/badge/yt--dlp-2026.10.26-red)
-![Tests](https://img.shields.io/badge/tests-71_passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-75_passed-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Página web local para colar um link do YouTube, ver detalhes (thumbnail, canal, duração, views, data) e baixar em **MP4** (vídeo) ou **MP3** (áudio). Roda local ou via Docker, com proteções contra rate-limit do YouTube e layout responsivo mobile.
@@ -77,8 +77,10 @@ Abrir http://localhost:8000
 
 ```bash
 docker build -t yt-downloader .
-docker run -d -p 8000:8000 yt-downloader
+docker run -d --network host yt-downloader
 ```
+
+`--network host` é necessário para o container sair pela **mesma rede do host (IPv4 + IPv6)**. A rede bridge padrão do Docker é só IPv4 e, quando o YouTube marca o IPv4 com verificação anti-bot (`Sign in to confirm you're not a bot`), todas as extrações falham dentro do container enquanto no host (via IPv6) funcionam. Com host network a porta 8000 é publicada direto no host (não use `-p`).
 
 Abrir http://localhost:8000
 
@@ -98,7 +100,7 @@ Abrir http://localhost:8000
 | `GET` | `/health` | Sonda de monitoramento → `{"status": "ok"}` |
 | `GET` | `/` | Interface web |
 
-Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`); excesso de uso retorna `429`/`503` com header `Retry-After`.
+Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`); excesso de uso retorna `429`/`503` com header `Retry-After`, e bloqueio anti-bot do YouTube retorna `503` com `Retry-After` (não confundir com `451`, reservado para restrição de idade).
 
 ## Estrutura do projeto
 
@@ -142,6 +144,7 @@ Auditoria de código própria com veredito **PASS** antes de cada merge na branc
 - **MP4 fragmentado**: downloads usam `-movflags frag_keyframe+empty_moov` para streaming via pipe. Players antigos (Windows Media Player pré-Win10) podem não reconhecer; browsers modernos e VLC funcionam.
 - **Transcode MP3**: ~1s de overhead do ffmpeg por download de áudio.
 - **Rate-limit do YouTube**: em caso de `429`, aguarde o `Retry-After` e tente de novo; o cache evita reconsultas repetidas.
+- **Verificação anti-bot do YouTube**: o YouTube pode responder `Sign in to confirm you're not a bot` para um IP/rede (comum em IPv4 residencial/CGNAT). Todas as *player clients* falham nesse cenário; a saída é sair por outra rota de rede (IPv6 funciona — por isso o Docker roda com `--network host`) ou passar cookies de uma conta logada. O app devolve `503` com a mensagem de anti-bot, separada da restrição de idade (`451`).
 
 ## Licença
 

@@ -133,6 +133,13 @@ async def api_info(request: Request, url: str = Query(..., min_length=8)):
         raise HTTPException(status_code=404, detail=str(e)) from e
     except PermissionError as e:
         raise HTTPException(status_code=451, detail=str(e)) from e
+    except yt.BotCheckError as e:
+        log.warning("info blocked by YouTube bot check")
+        raise HTTPException(
+            status_code=503,
+            detail=str(e),
+            headers={"Retry-After": "60"},
+        ) from e
     except ConnectionError as e:
         # L3: detalhe genérico (upstream já logado em yt.get_info).
         log.warning("info failed (rede/429)")
