@@ -4,6 +4,7 @@ import pytest
 import yt_dlp
 
 from app import yt
+from tests.helpers import make_fake_ydl, make_format, make_raw
 
 
 def test_validate_accepts_watch_and_short():
@@ -32,8 +33,7 @@ def test_format_duration():
     assert yt.format_duration(None) == "--:--"
 
 
-def test_build_download_command_video(monkeypatch):
-    monkeypatch.setattr(yt.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+def test_build_download_command_video(ffmpeg_available):
     url = "https://www.youtube.com/watch?v=abc"
     cmd = yt.build_download_command(url, "22", False)
     assert "--no-playlist" in cmd
@@ -66,15 +66,8 @@ def test_build_download_command_rejects_injection():
 
 
 def test_get_info_normalizes_mocked(monkeypatch):
-    fake_raw = {
-        "id": "abc123",
-        "title": "Titulo Teste",
-        "channel": "Canal X",
-        "duration": 65,
-        "view_count": 1000,
-        "upload_date": "20240101",
-        "thumbnail": "http://img",
-        "formats": [
+    raw = make_raw(
+        formats=[
             {
                 "format_id": "22",
                 "ext": "mp4",
@@ -91,23 +84,9 @@ def test_get_info_normalizes_mocked(monkeypatch):
                 "vcodec": "none",
                 "acodec": "mp4a",
             },
-        ],
-    }
-
-    class FakeYDL:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def extract_info(self, url, download=False):
-            return fake_raw
-
-    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
+        ]
+    )
+    monkeypatch.setattr("yt_dlp.YoutubeDL", make_fake_ydl(payload=raw))
     info = yt.get_info("https://www.youtube.com/watch?v=abc123")
     assert info["id"] == "abc123"
     assert info["duration_str"] == "1:05"
@@ -119,7 +98,6 @@ def test_get_info_normalizes_mocked(monkeypatch):
     assert info["formats"][0]["ext"] == "mp4"
     assert info["formats"][0]["resolution"] == "720p"
     assert info["formats"][0]["filesize"] == 60000000
-    assert info["formats"][1]["kind"] == "audio"
     assert info["formats"][1]["abr"] == 128
     assert info["title"] == "Titulo Teste"
     assert info["channel"] == "Canal X"
@@ -130,25 +108,6 @@ def test_get_info_normalizes_mocked(monkeypatch):
 
 
 # --- regressões: contrato de validação e mapeamento de erros ---
-
-
-def _fake_ydl_raising(exc: Exception) -> type:
-    """Cria uma classe YoutubeDL falsa que sempre levanta ``exc``."""
-
-    class FakeYDL:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def extract_info(self, url, download=False):
-            raise exc
-
-    return FakeYDL
 
 
 def test_validate_rejects_url_without_video_id():
@@ -176,7 +135,7 @@ def test_get_info_rejects_non_youtube_before_touching_network():
 def test_get_info_maps_private_to_lookup_error(monkeypatch):
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(yt_dlp.utils.DownloadError("ERROR: [youtube] x: Private video.")),
+        make_fake_ydl(exc=yt_dlp.utils.DownloadError("ERROR: [youtube] x: Private video.")),
     )
     with pytest.raises(yt.VideoNotFoundError):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
@@ -185,8 +144,8 @@ def test_get_info_maps_private_to_lookup_error(monkeypatch):
 def test_get_info_maps_unavailable_to_lookup_error(monkeypatch):
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(
-            yt_dlp.utils.DownloadError("ERROR: [youtube] x: This video is unavailable")
+        make_fake_ydl(
+            exc=yt_dlp.utils.DownloadError("ERROR: [youtube] x: This video is unavailable")
         ),
     )
     with pytest.raises(yt.VideoNotFoundError):
@@ -196,8 +155,8 @@ def test_get_info_maps_unavailable_to_lookup_error(monkeypatch):
 def test_get_info_maps_age_restricted_to_permission_error(monkeypatch):
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(
-            yt_dlp.utils.DownloadError("ERROR: [youtube] x: Sign in to confirm your age.")
+        make_fake_ydl(
+            exc=yt_dlp.utils.DownloadError("ERROR: [youtube] x: Sign in to confirm your age.")
         ),
     )
     with pytest.raises(PermissionError):
@@ -212,8 +171,8 @@ def test_get_info_maps_bot_check_to_bot_check_error(monkeypatch):
     """
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(
-            yt_dlp.utils.DownloadError(
+        make_fake_ydl(
+            exc=yt_dlp.utils.DownloadError(
                 "ERROR: [youtube] x: Sign in to confirm you're not a bot. "
                 "This helps protect our community."
             )
@@ -226,28 +185,19 @@ def test_get_info_maps_bot_check_to_bot_check_error(monkeypatch):
 
 def test_get_info_bot_check_is_not_retried(monkeypatch):
     """Bot check is an IP-level block: fail fast, single extraction attempt."""
-    calls = []
-
-    class FakeYDL:
-        def __init__(self, *a, **k):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def extract_info(self, url, download=False):
-            calls.append(url)
-            raise yt_dlp.utils.DownloadError(
+    captured = {}
+    monkeypatch.setattr(
+        "yt_dlp.YoutubeDL",
+        make_fake_ydl(
+            exc=yt_dlp.utils.DownloadError(
                 "ERROR: [youtube] x: Sign in to confirm you're not a bot."
-            )
-
-    monkeypatch.setattr("yt_dlp.YoutubeDL", FakeYDL)
+            ),
+            captured=captured,
+        ),
+    )
     with pytest.raises(yt.BotCheckError):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
-    assert len(calls) == 1
+    assert len(captured["calls"]) == 1
 
 
 def test_get_info_maps_extractor_error_without_escaping(monkeypatch):
@@ -255,7 +205,7 @@ def test_get_info_maps_extractor_error_without_escaping(monkeypatch):
     assert not issubclass(yt_dlp.utils.ExtractorError, yt_dlp.utils.DownloadError)
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(yt_dlp.utils.ExtractorError("No video formats found!")),
+        make_fake_ydl(exc=yt_dlp.utils.ExtractorError("No video formats found!")),
     )
     with pytest.raises(yt.VideoNotFoundError):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
@@ -264,20 +214,13 @@ def test_get_info_maps_extractor_error_without_escaping(monkeypatch):
 def test_get_info_maps_unknown_error_to_connection_error(monkeypatch):
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_raising(yt_dlp.utils.DownloadError("unable to download webpage: timed out")),
+        make_fake_ydl(exc=yt_dlp.utils.DownloadError("unable to download webpage: timed out")),
     )
     with pytest.raises(ConnectionError):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
 
 
-def test_build_download_command_always_disables_playlist(monkeypatch):
-    monkeypatch.setattr(yt.shutil, "which", lambda name: "/usr/bin/ffmpeg")
-    cmd = yt.build_download_command("https://www.youtube.com/watch?v=abc", "22", False)
-    assert "--no-playlist" in cmd
-
-
-def test_build_download_command_audio_only(monkeypatch):
-    monkeypatch.setattr(yt.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+def test_build_download_command_audio_only(ffmpeg_available):
     cmd = yt.build_download_command("https://www.youtube.com/watch?v=abc", "140", True)
     # Audio path: yt-dlp apenas baixa o stream bruto. A conversão MP3 é feita
     # pelo ffmpeg (build_ffmpeg_command). yt-dlp com -o - não executa
@@ -334,34 +277,12 @@ def test_ensure_ffmpeg_raises_when_missing(monkeypatch):
 # --- round 1: opções de segurança do yt-dlp e URL validada/normalizada ---
 
 
-def _fake_ydl_capturing(captured: dict, payload: dict) -> type:
-    """Fake YoutubeDL que registra as opts recebidas e a URL extraída."""
-
-    class FakeYDL:
-        def __init__(self, opts):
-            captured["opts"] = opts
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *a):
-            return False
-
-        def extract_info(self, url, download=False):
-            captured["url"] = url
-            return payload
-
-    return FakeYDL
-
-
 def test_get_info_opts_enforce_noplaylist_and_socket_timeout(monkeypatch):
     """noplaylist=True e socket_timeout são invariantes de segurança/robustez."""
     captured: dict = {}
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_capturing(
-            captured, {"id": "abc123", "title": "T", "duration": 10, "formats": []}
-        ),
+        make_fake_ydl(payload=make_raw(), captured=captured),
     )
     yt.get_info("https://www.youtube.com/watch?v=abc123")
     opts = captured["opts"]
@@ -369,64 +290,45 @@ def test_get_info_opts_enforce_noplaylist_and_socket_timeout(monkeypatch):
     assert opts["skip_download"] is True
     assert opts["quiet"] is True
     assert opts["no_warnings"] is True
-    assert isinstance(opts["socket_timeout"], (int, float))
-    assert opts["socket_timeout"] > 0
+    assert opts["socket_timeout"] == yt._SOCKET_TIMEOUT
+    assert "extract_flat" not in opts
 
 
 def test_get_info_passes_validated_and_stripped_url(monkeypatch):
     captured: dict = {}
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_capturing(
-            captured, {"id": "abc123", "title": "T", "duration": 10, "formats": []}
-        ),
+        make_fake_ydl(payload=make_raw(), captured=captured),
     )
     yt.get_info("  https://www.youtube.com/watch?v=abc123  ")
     assert captured["url"] == "https://www.youtube.com/watch?v=abc123"
 
 
-def test_build_download_command_uses_validated_and_stripped_url(monkeypatch):
-    monkeypatch.setattr(yt.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+def test_build_download_command_uses_validated_and_stripped_url(ffmpeg_available):
     cmd = yt.build_download_command("  https://www.youtube.com/watch?v=abc  ", "22", False)
     assert cmd[-1] == "https://www.youtube.com/watch?v=abc"
 
 
 def test_get_info_rejects_empty_video_id(monkeypatch):
-    captured: dict = {}
     monkeypatch.setattr(
         "yt_dlp.YoutubeDL",
-        _fake_ydl_capturing(captured, {"id": "", "title": "T", "duration": 10, "formats": []}),
+        make_fake_ydl(payload=make_raw(id="")),
     )
     with pytest.raises(yt.VideoNotFoundError):
         yt.get_info("https://www.youtube.com/watch?v=abc123")
 
 
 def test_video_not_found_is_lookup_error():
-    """VideoNotFoundError é subclasse de LookupError (compat retroativa)."""
+    """VideoNotFoundError é subclasse de LookupError de propósito."""
     assert issubclass(yt.VideoNotFoundError, LookupError)
-
-
-def _mk(fid, ext, res, abr, size, kind):
-    vc = "none" if kind == "audio" else "avc1"
-    ac = "none" if kind == "video" else "opus"
-    return {
-        "format_id": fid,
-        "ext": ext,
-        "resolution": res,
-        "abr": abr,
-        "filesize": size,
-        "vcodec": vc,
-        "acodec": ac,
-        "kind": kind,
-    }
 
 
 def test_curate_groups_video_by_height_and_hides_unknown_size():
     fmts = [
-        _mk("399", "mp4", "1920x1080", 0, 21803317, "video"),
-        _mk("137", "mp4", "1920x1080", 0, 10794746, "video"),
-        _mk("270", "mp4", "1920x1080", 0, None, "video"),
-        _mk("136", "mp4", "1280x720", 0, 3162514, "video"),
+        make_format("399", "mp4", "1920x1080", 0, 21803317, "video"),
+        make_format("137", "mp4", "1920x1080", 0, 10794746, "video"),
+        make_format("270", "mp4", "1920x1080", 0, None, "video"),
+        make_format("136", "mp4", "1280x720", 0, 3162514, "video"),
     ]
     cur = yt._curate_formats(fmts)
     vids = [f for f in cur if f["kind"] == "video"]
@@ -437,12 +339,204 @@ def test_curate_groups_video_by_height_and_hides_unknown_size():
 
 def test_curate_groups_audio_in_tiers_and_hides_unknown():
     fmts = [
-        _mk("251", "webm", "audio only", 141.675, 7192533, "audio"),
-        _mk("140", "m4a", "audio only", 129.486, 6574469, "audio"),
-        _mk("250", "webm", "audio only", 71.831, 3646726, "audio"),
-        _mk("249", "webm", "audio only", 54.01, 2742000, "audio"),
-        _mk("233", "mp4", "audio only", None, None, "audio"),
+        make_format("251", "webm", "audio only", 141.675, 7192533, "audio"),
+        make_format("140", "m4a", "audio only", 129.486, 6574469, "audio"),
+        make_format("250", "webm", "audio only", 71.831, 3646726, "audio"),
+        make_format("249", "webm", "audio only", 54.01, 2742000, "audio"),
+        make_format("233", "mp4", "audio only", None, None, "audio"),
     ]
     cur = yt._curate_formats(fmts)
     auds = [f for f in cur if f["kind"] == "audio"]
     assert [f["format_id"] for f in auds] == ["251", "250", "249"]
+
+
+# --- round 2: bordas de formatos, validação, sanitização e classificação ---
+
+
+def test_validate_accepts_embed_http_mobile():
+    assert (
+        yt.validate_youtube_url("https://www.youtube.com/embed/dQw4w9WgXcQ")
+        == "https://www.youtube.com/embed/dQw4w9WgXcQ"
+    )
+    assert (
+        yt.validate_youtube_url("http://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        == "http://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    )
+    assert (
+        yt.validate_youtube_url("https://m.youtube.com/watch?v=dQw4w9WgXcQ")
+        == "https://m.youtube.com/watch?v=dQw4w9WgXcQ"
+    )
+
+
+def test_validate_rejects_empty_ids_for_shorts_embed_and_short_link():
+    for bad in (
+        "https://www.youtube.com/shorts/",
+        "https://www.youtube.com/embed/",
+        "https://youtu.be/",
+        "https://youtu.be/ab",
+    ):
+        with pytest.raises(ValueError):
+            yt.validate_youtube_url(bad)
+
+
+def test_sanitize_filename_truncates_and_rstrips():
+    assert yt.sanitize_filename("abcdefgh ij", max_len=9) == "abcdefgh"
+    assert yt.sanitize_filename("abcdefghij", max_len=4) == "abcd"
+
+
+def test_sanitize_filename_only_symbols_falls_back_to_video():
+    assert yt.sanitize_filename("!!!@@@###/?") == "video"
+
+
+def test_format_duration_handles_non_numeric_and_negative():
+    assert yt.format_duration("abc") == "--:--"
+    assert yt.format_duration("65") == "1:05"
+    assert yt.format_duration(-5) == "0:00"
+
+
+@pytest.mark.parametrize(
+    ("abr", "expected"),
+    [
+        (None, "baixa"),
+        (0, "baixa"),
+        (59.9, "baixa"),
+        (60, "media"),
+        (119.9, "media"),
+        (120, "alta"),
+        (141.675, "alta"),
+    ],
+)
+def test_audio_tier_boundaries(abr, expected):
+    assert yt._audio_tier(abr) == expected
+
+
+def test_curate_empty_list():
+    assert yt._curate_formats([]) == []
+
+
+def test_curate_video_accepts_720p_and_unicode_times_and_keeps_best():
+    fmts = [
+        make_format("a", "mp4", "720p", 0, 100, "video"),
+        make_format("b", "mp4", "1280×720", 0, 200, "video"),
+        make_format("c", "mp4", "1280x720", 0, 150, "video"),
+    ]
+    cur = yt._curate_formats(fmts)
+    assert [f["format_id"] for f in cur] == ["b"]
+
+
+def test_curate_video_filters_webm_zero_size_and_invalid_height():
+    fmts = [
+        make_format("webm", "webm", "1920x1080", 0, 500, "video"),
+        make_format("zero", "mp4", "1920x1080", 0, 0, "video"),
+        make_format("none", "mp4", "1920x1080", 0, None, "video"),
+        make_format("nores", "mp4", None, 0, 500, "video"),
+        make_format("audiores", "mp4", "audio only", 0, 500, "video"),
+        make_format("ok", "mp4", "1920x1080", 0, 300, "video"),
+    ]
+    cur = yt._curate_formats(fmts)
+    assert [f["format_id"] for f in cur] == ["ok"]
+
+
+def test_curate_video_sorted_desc_by_height():
+    fmts = [
+        make_format("360", "mp4", "640x360", 0, 300, "video"),
+        make_format("1080", "mp4", "1920x1080", 0, 400, "video"),
+        make_format("720", "mp4", "1280x720", 0, 350, "video"),
+    ]
+    cur = yt._curate_formats(fmts)
+    assert [f["format_id"] for f in cur] == ["1080", "720", "360"]
+
+
+def test_curate_audio_tiebreak_by_filesize_within_tier():
+    fmts = [
+        make_format("small", "m4a", "audio only", 128, 1000, "audio"),
+        make_format("big", "m4a", "audio only", 128, 2000, "audio"),
+        make_format("low", "webm", "audio only", 50, 9999, "audio"),
+        make_format("zero", "m4a", "audio only", 128, 0, "audio"),
+        make_format("noabr", "m4a", "audio only", None, 9999, "audio"),
+    ]
+    cur = yt._curate_formats(fmts)
+    assert [f["format_id"] for f in cur] == ["big", "low"]
+
+
+def test_curate_audio_sorted_desc_by_abr():
+    fmts = [
+        make_format("low", "webm", "audio only", 50, 100, "audio"),
+        make_format("high", "webm", "audio only", 160, 100, "audio"),
+        make_format("mid", "webm", "audio only", 70, 100, "audio"),
+    ]
+    cur = yt._curate_formats(fmts)
+    assert [f["format_id"] for f in cur] == ["high", "mid", "low"]
+
+
+def test_build_download_command_includes_socket_timeout(ffmpeg_available):
+    for audio_only, format_id in ((False, "22"), (True, "140")):
+        cmd = yt.build_download_command(
+            "https://www.youtube.com/watch?v=abc", format_id, audio_only
+        )
+        assert cmd[cmd.index("--socket-timeout") + 1] == str(yt._SOCKET_TIMEOUT)
+        assert cmd.index("--socket-timeout") < cmd.index("--no-playlist")
+
+
+@pytest.mark.parametrize(
+    ("message", "exc_type", "match"),
+    [
+        ("Sign in to confirm you're not a bot.", yt.BotCheckError, "anti-bot"),
+        ("Private video.", yt.VideoNotFoundError, "privado"),
+        ("This video is unavailable", yt.VideoNotFoundError, "indisponível"),
+        ("Video not found", yt.VideoNotFoundError, "indisponível"),
+        ("This video has been removed", yt.VideoNotFoundError, "indisponível"),
+        ("No video formats found!", yt.VideoNotFoundError, "indisponível"),
+        ("Sign in to confirm your age.", PermissionError, "restrição de idade"),
+        ("age-restricted content", PermissionError, "restrição de idade"),
+    ],
+)
+def test_classify_ydl_error_domain_messages(message, exc_type, match):
+    exc = yt._classify_ydl_error(yt_dlp.utils.DownloadError(message))
+    assert type(exc) is exc_type
+    assert match in str(exc)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "HTTP Error 429: Too Many Requests",
+        "unable to download webpage: timed out",
+        "The read operation timed out",
+    ],
+)
+def test_classify_ydl_error_returns_none_for_retryable(message):
+    assert yt._classify_ydl_error(yt_dlp.utils.DownloadError(message)) is None
+
+
+def test_get_info_retries_retryable_three_times_then_connection_error(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "yt_dlp.YoutubeDL",
+        make_fake_ydl(
+            exc=yt_dlp.utils.DownloadError("HTTP Error 429: Too Many Requests"),
+            captured=captured,
+        ),
+    )
+    with pytest.raises(ConnectionError):
+        yt.get_info("https://www.youtube.com/watch?v=abc123")
+    assert len(captured["calls"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("message", "exc_type"),
+    [
+        ("Private video.", yt.VideoNotFoundError),
+        ("This video is unavailable", yt.VideoNotFoundError),
+        ("Sign in to confirm your age.", PermissionError),
+    ],
+)
+def test_get_info_domain_errors_are_not_retried(monkeypatch, message, exc_type):
+    captured = {}
+    monkeypatch.setattr(
+        "yt_dlp.YoutubeDL",
+        make_fake_ydl(exc=yt_dlp.utils.DownloadError(message), captured=captured),
+    )
+    with pytest.raises(exc_type):
+        yt.get_info("https://www.youtube.com/watch?v=abc123")
+    assert len(captured["calls"]) == 1

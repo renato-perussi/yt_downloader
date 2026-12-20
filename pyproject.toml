@@ -2,7 +2,11 @@
 name = "yt-downloader"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["fastapi==0.162.0", "uvicorn[standard]==0.54.0", "yt-dlp==2026.10.26"]
+dependencies = [
+    "fastapi==0.162.0",
+    "uvicorn[standard]==0.54.0",
+    "yt-dlp==2026.10.26",
+]
 
 [tool.ruff]
 line-length = 100

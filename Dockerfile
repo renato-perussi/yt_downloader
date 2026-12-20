@@ -9,13 +9,16 @@ RUN apt-get update && \
 
 WORKDIR /app
 
-COPY requirements.txt .
+# Usuário sem privilégios criado antes dos COPY para dar --chown direto:
+# evita um layer extra de copy-up do chown -R.
+RUN useradd -m app
+
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY static ./static
+COPY --chown=app:app app ./app
+COPY --chown=app:app static ./static
 
-RUN useradd -m app && chown -R app:app /app
 USER app
 
 EXPOSE 8000

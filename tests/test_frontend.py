@@ -1,10 +1,5 @@
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
-from app.main import app
-
-client = TestClient(app)
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "static"
 
 
@@ -36,7 +31,7 @@ def test_frontend_hooks_exist():
     assert "min-h-[calc(100vh-4rem)]" in html, "hero deve ocupar a viewport no estado inicial"
 
 
-def test_static_assets_are_served():
+def test_static_assets_are_served(client):
     """Os assets do frontend precisam ser servidos pelo mount /static."""
     for asset in ["index.html", "app.js", "styles.css"]:
         r = client.get(f"/static/{asset}")

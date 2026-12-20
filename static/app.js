@@ -1,12 +1,17 @@
 const $ = (id) => document.getElementById(id);
 
+// Formata número com casas fixas e separador decimal pt-BR ("6,9").
+function fmtDecimal(value, digits) {
+  return Number(value).toFixed(digits).replace(".", ",");
+}
+
 // Tamanho aproximado em pt-BR ("~6,9 MB"). O backend usa filesize_approx,
 // então o "~" deixa claro que é estimativa.
 function fmtSize(n) {
   if (!n) return "—";
   const mb = n / 1048576;
-  const s = mb >= 1000 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
-  return `~${s.replace(".", ",")}`;
+  const s = mb >= 1000 ? `${fmtDecimal(mb / 1024, 2)} GB` : `${fmtDecimal(mb, 1)} MB`;
+  return `~${s}`;
 }
 
 // "20180124" → "24/01/2018". Formato cru do yt-dlp, ilegível na UI.
@@ -20,8 +25,8 @@ function formatUploadDate(yyyymmdd) {
 function formatViews(views) {
   const v = Number(views);
   if (!Number.isFinite(v)) return "";
-  if (v >= 1000000) return `${(v / 1000000).toFixed(1).replace(".", ",")} mi de visualizações`;
-  if (v >= 1000) return `${(v / 1000).toFixed(1).replace(".", ",")} mil visualizações`;
+  if (v >= 1000000) return `${fmtDecimal(v / 1000000, 1)} mi de visualizações`;
+  if (v >= 1000) return `${fmtDecimal(v / 1000, 1)} mil visualizações`;
   if (v === 1) return "1 visualização";
   return `${v.toLocaleString("pt-BR")} visualizações`;
 }
@@ -53,7 +58,7 @@ function dockHero() {
 async function fetchInfo() {
   // Guard de concorrência: evita dois fetches simultâneos (Enter repetido)
   // enquanto o primeiro request ainda está em andamento.
-  if (document.getElementById("fetch-btn").disabled) return;
+  if ($("fetch-btn").disabled) return;
   const url = $("url-input").value.trim();
   $("status").textContent = "";
   $("result").classList.add("hidden");
@@ -130,6 +135,21 @@ function qualityLabel(f) {
   return `${audioTierLabel(f.abr)} • MP3 • ${fmtSize(f.filesize)}`;
 }
 
+// Tipo escolhido no select ("audio" ou "video"), normalizado.
+function selectedType() {
+  return $("type-select").value === "audio" ? "audio" : "video";
+}
+
+// Cria uma <option> com rótulo via textContent (não innerHTML): os
+// metadados vêm do yt-dlp (resolution/format_note/ext) e não podem
+// injetar HTML no DOM.
+function addOption(select, value, label) {
+  const opt = document.createElement("option");
+  opt.value = value;
+  opt.textContent = label;
+  select.appendChild(opt);
+}
+
 // Preenche o select único de qualidade com os formatos do tipo atual,
 // ordenados da melhor para a pior qualidade.
 function fillQuality() {
@@ -139,24 +159,15 @@ function fillQuality() {
     .filter((f) => (currentType === "video" ? f.kind === "video" && f.ext === "mp4" : f.kind === "audio"))
     .sort(sortByQuality);
   if (!items.length) {
-    const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = currentType === "video" ? "Sem vídeo MP4" : "Sem áudio";
-    select.appendChild(opt);
+    addOption(select, "", currentType === "video" ? "Sem vídeo MP4" : "Sem áudio");
     select.disabled = true;
   } else {
     select.disabled = false;
     items.forEach((item, i) => {
-      const opt = document.createElement("option");
-      opt.value = item.format_id;
-      // Rótulo via textContent (não innerHTML): os metadados vêm do
-      // yt-dlp (resolution/format_note/ext) e não podem injetar HTML no DOM.
       // Primeira opção = melhor qualidade → marcada como recomendada.
-      opt.textContent = qualityLabel(item) + (i === 0 ? " ★ Recomendada" : "");
-      select.appendChild(opt);
+      addOption(select, item.format_id, qualityLabel(item) + (i === 0 ? " ★ Recomendada" : ""));
     });
   }
-  $("download-btn").textContent = "Download";
 }
 
 // Badge de estatística no padrão do Design System (section 3 — Badges):
@@ -199,7 +210,7 @@ function render(info, url) {
   renderMeta(info);
   cachedFormats = info.formats || [];
   cachedUrl = url;
-  currentType = $("type-select").value === "audio" ? "audio" : "video";
+  currentType = selectedType();
   fillQuality();
 
   $("download-btn").onclick = () => {
@@ -212,13 +223,13 @@ function render(info, url) {
 }
 
 $("type-select").addEventListener("change", () => {
-  currentType = $("type-select").value === "audio" ? "audio" : "video";
+  currentType = selectedType();
   fillQuality();
 });
 
 $("fetch-btn").onclick = fetchInfo;
 $("url-input").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
-  if (document.getElementById("fetch-btn").disabled) return;
+  if ($("fetch-btn").disabled) return;
   fetchInfo();
 });

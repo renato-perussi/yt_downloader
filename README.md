@@ -3,7 +3,7 @@
 ![Python 3.12](https://img.shields.io/badge/python-3.12-blue)
 ![Docker Ready](https://img.shields.io/badge/docker-ready-2496ED)
 ![yt-dlp](https://img.shields.io/badge/yt--dlp-2026.10.26-red)
-![Tests](https://img.shields.io/badge/tests-75_passed-brightgreen)
+![Tests](https://img.shields.io/badge/tests-passing-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
 Página web local para colar um link do YouTube, ver detalhes (thumbnail, canal, duração, views, data) e baixar em **MP4** (vídeo) ou **MP3** (áudio). Roda local ou via Docker, com proteções contra rate-limit do YouTube e layout responsivo mobile.
@@ -54,7 +54,7 @@ Página web local para colar um link do YouTube, ver detalhes (thumbnail, canal,
 | Backend | FastAPI (async), yt-dlp, ffmpeg (pipe, sem arquivo temporário) |
 | Frontend | HTML + Tailwind (CDN), vanilla JS, Lucide/Iconify |
 | Infra | Docker (`python:3.12-slim`), `USER app`, `HEALTHCHECK` |
-| Qualidade | pytest (71 testes), ruff |
+| Qualidade | pytest, ruff |
 
 ## Pré-requisitos
 
@@ -100,7 +100,21 @@ Abrir http://localhost:8000
 | `GET` | `/health` | Sonda de monitoramento → `{"status": "ok"}` |
 | `GET` | `/` | Interface web |
 
-Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`); excesso de uso retorna `429`/`503` com header `Retry-After`, e bloqueio anti-bot do YouTube retorna `503` com `Retry-After` (não confundir com `451`, reservado para restrição de idade).
+### Status codes
+
+| Código | Quando ocorre |
+|---|---|
+| `400` | URL fora dos domínios YouTube aceitos ou `format_id` inválido (validação do handler) |
+| `404` | Vídeo não encontrado (`/api/info`) |
+| `422` | Query params inválidos (validação automática do FastAPI): `url` ausente ou com menos de 8 caracteres (`Query(min_length=8)`), `format_id` ausente ou fora de 1–32 caracteres, `audio_only` não booleano |
+| `429` | Rate-limit por IP (20 req/min em `/api/info`, 10 req/min em `/api/download`) + header `Retry-After` |
+| `451` | Restrição de idade/permissão do vídeo (`PermissionError`) |
+| `500` | Erro interno, `ffmpeg` ausente ou falha ao iniciar o subprocesso de download |
+| `502` | Falha de rede/leitura no YouTube (`/api/info`) ou pipeline de download morto antes do 1º chunk (timeout, `rc != 0`, formato inválido) |
+| `503` | Anti-bot do YouTube (`Retry-After: 60`) **ou** servidor ocupado — semáforo de 3 downloads simultâneos (`Retry-After: 10`) |
+| `504` | Timeout de 30 s ao consultar o YouTube em `/api/info` |
+
+Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`). Depois do primeiro chunk o download já respondeu `200`; se a pipeline morrer no meio, o arquivo chega truncado (trade-off do streaming).
 
 ## Estrutura do projeto
 
@@ -113,12 +127,17 @@ Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`); excesso de uso
 │   ├── index.html     # UI (FormFlow)
 │   ├── app.js         # fetch/render, ordenação melhor→pior, badges, dockHero
 │   └── styles.css     # tokens do design system + responsivo
-├── tests/             # pytest (info, download, antiblock, frontend, saúde)
-├── docs/screenshots/  # prints usados neste README (fora da imagem Docker)
-├── Dockerfile         # python:3.12-slim + ffmpeg, USER app, HEALTHCHECK
-├── requirements.txt
-├── pyproject.toml     # ruff + pytest
-└── LICENSE            # MIT
+├── tests/
+│   ├── conftest.py      # fixtures compartilhadas (modo testing, rate-limit, cache)
+│   └── test_*.py        # pytest: API, download, antiblock, yt-dlp, frontend, saúde
+├── design_system/       # design-system.html: referência visual (fora da imagem Docker)
+├── docs/screenshots/    # prints usados neste README (fora da imagem Docker)
+├── Dockerfile           # python:3.12-slim + ffmpeg, USER app, HEALTHCHECK
+├── .dockerignore        # contexto enxuto: exclui .venv, tests, docs, design_system, caches
+├── requirements.txt     # runtime: FastAPI, uvicorn, yt-dlp
+├── requirements_dev.txt # -r requirements.txt + ruff, pytest, httpx
+├── pyproject.toml       # deps do projeto + ruff + pytest
+└── LICENSE              # MIT
 ```
 
 ## Testes e qualidade
@@ -145,6 +164,7 @@ Auditoria de código própria com veredito **PASS** antes de cada merge na branc
 - **Transcode MP3**: ~1s de overhead do ffmpeg por download de áudio.
 - **Rate-limit do YouTube**: em caso de `429`, aguarde o `Retry-After` e tente de novo; o cache evita reconsultas repetidas.
 - **Verificação anti-bot do YouTube**: o YouTube pode responder `Sign in to confirm you're not a bot` para um IP/rede (comum em IPv4 residencial/CGNAT). Todas as *player clients* falham nesse cenário; a saída é sair por outra rota de rede (IPv6 funciona — por isso o Docker roda com `--network host`) ou passar cookies de uma conta logada. O app devolve `503` com a mensagem de anti-bot, separada da restrição de idade (`451`).
+- **403 intermitente do googlevideo**: o YouTube às vezes entrega URLs assinadas que respondem `403 Forbidden` (o yt-dlp sai com `ffmpeg exited with code 8` e stdout vazio), mais no player client `visionos` sem runtime JS. O `/api/download` refaz a extração e tenta até 3 vezes antes de enviar os headers; se todas falharem, devolve `502 Download falhou`.
 
 ## Licença
 
