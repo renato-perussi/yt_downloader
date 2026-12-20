@@ -557,3 +557,10 @@ def test_static_class_tokens_exist_in_compiled_css():
     assert missing_js == [], f"classes do JS sem regra CSS: {missing_js}"
     # Allowlist não pode crescer sem revisão explícita.
     assert _STATIC_CLASS_ALLOWLIST == {"theme-toggle-icon"}
+
+
+def test_hero_subtitle_balances_wrap():
+    parser, _ = _parse_index()
+    subs = [el for el in parser.elements if "hero-sub" in str(el["attrs"].get("class", "")).split()]
+    assert len(subs) == 1
+    assert "text-balance" in _classes(subs[0])
