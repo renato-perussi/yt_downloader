@@ -227,13 +227,14 @@ async def _security_headers(
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
     csp = (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com "
-        "https://code.iconify.design; "
-        "style-src 'self' 'unsafe-inline' https:; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "script-src 'self'; "
+        "style-src 'self'; "
+        "font-src 'self'; "
         "img-src 'self' https: data:; "
-        "connect-src 'self' https://api.iconify.design https://api.unisvg.com "
-        "https://api.simplesvg.com; "
+        "connect-src 'self'; "
+        "base-uri 'self'; "
+        "form-action 'self'; "
+        "object-src 'none'; "
         "frame-ancestors 'self'"
     )
     resp.headers.setdefault("Content-Security-Policy", csp)

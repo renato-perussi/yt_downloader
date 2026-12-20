@@ -15,6 +15,52 @@ from tests.helpers import (
     raising,
 )
 
+EXPECTED_CSP = {
+    "default-src": "'self'",
+    "script-src": "'self'",
+    "style-src": "'self'",
+    "font-src": "'self'",
+    "img-src": "'self' https: data:",
+    "connect-src": "'self'",
+    "base-uri": "'self'",
+    "form-action": "'self'",
+    "object-src": "'none'",
+    "frame-ancestors": "'self'",
+}
+
+_FORBIDDEN_CSP_HOSTS = (
+    "cdn.tailwindcss.com",
+    "code.iconify.design",
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "api.iconify.design",
+    "unpkg.com",
+)
+
+
+def _parse_csp(header: str) -> dict[str, str]:
+    """Converte o header CSP em ``{diretiva: valor normalizado}``."""
+    directives: dict[str, str] = {}
+    for raw_directive in header.split(";"):
+        part = raw_directive.strip()
+        if not part:
+            continue
+        name, _, value = part.partition(" ")
+        directives[name.strip().lower()] = " ".join(value.split())
+    return directives
+
+
+def _assert_csp(response, label: str = "") -> None:
+    suffix = f" ({label})" if label else ""
+    csp = response.headers.get("Content-Security-Policy")
+    assert csp, f"Content-Security-Policy ausente{suffix}"
+    assert _parse_csp(csp) == EXPECTED_CSP, f"CSP divergente{suffix}: {csp}"
+    # Frontend 100% local: sem CDNs externos nem scripts/estilos inline.
+    assert "'unsafe-inline'" not in csp
+    assert "'unsafe-eval'" not in csp
+    for host in _FORBIDDEN_CSP_HOSTS:
+        assert host not in csp, host
+
 
 def test_root_serves_html(client):
     r = client.get("/")
@@ -665,9 +711,54 @@ def test_security_headers_and_csp_without_unpkg(client):
     assert r.headers["X-Content-Type-Options"] == "nosniff"
     assert r.headers["X-Frame-Options"] == "SAMEORIGIN"
     assert r.headers["Referrer-Policy"] == "no-referrer"
-    csp = r.headers["Content-Security-Policy"]
-    assert "script-src 'self'" in csp
-    assert "unpkg.com" not in csp
+    _assert_csp(r, "/health")
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [
+        ("/health", 200),
+        ("/", 200),
+        ("/static/app.js", 200),
+        ("/static/app-core.js", 200),
+        ("/static/tailwind.css", 200),
+        ("/static/styles.css", 200),
+        ("/api/info?url=https%3A%2F%2Fvimeo.com%2F12345678", 400),
+        ("/api/info?url=x", 422),
+    ],
+    ids=[
+        "health",
+        "index",
+        "app-js",
+        "app-core-js",
+        "tailwind-css",
+        "styles-css",
+        "error-400-invalid-host",
+        "error-422-short-url",
+    ],
+)
+def test_csp_directives_complete_on_success_and_error_responses(client, path, expected_status):
+    """CSP completa (conjunto exato de diretivas) em HTML, assets e erros."""
+    r = client.get(path)
+    assert r.status_code == expected_status, path
+    _assert_csp(r, path)
+
+
+def test_static_assets_are_served(client):
+    """Assets do frontend servidos pelo mount /static com content-type correto."""
+    expected_types = {
+        "index.html": "text/html",
+        "app.js": "javascript",
+        "app-core.js": "javascript",
+        "styles.css": "text/css",
+        "tailwind.css": "text/css",
+        "theme.js": "javascript",
+    }
+    for asset, expected_type in expected_types.items():
+        r = client.get(f"/static/{asset}")
+        assert r.status_code == 200, asset
+        assert r.content, asset
+        assert expected_type in r.headers["content-type"], (asset, r.headers["content-type"])
 
 
 def test_root_without_index_returns_500(monkeypatch, client, tmp_path):

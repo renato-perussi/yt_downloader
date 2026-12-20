@@ -1,81 +1,175 @@
 const $ = (id) => document.getElementById(id);
 
-// Formata número com casas fixas e separador decimal pt-BR ("6,9").
-function fmtDecimal(value, digits) {
-  return Number(value).toFixed(digits).replace(".", ",");
+// Helpers puros vivem em app-core.js (carregado antes deste arquivo):
+// formatViews → "visualizações" em pt-BR; isYouTubeUrl valida youtube.com /
+// youtu.be; qualityLabel rotula áudio como MP3.
+const {
+  formatUploadDate,
+  formatViews,
+  errorMessage,
+  isYouTubeUrl,
+  normalizeYouTubeUrl,
+  qualityLabel,
+  sortByQuality,
+} = window.YTApp;
+
+// Texto de ajuda padrão do seletor de qualidade (restaurado quando há itens).
+const QUALITY_HINT_DEFAULT = $("quality-hint").textContent;
+
+function showStatus(text, isError = false) {
+  const status = $("status");
+  status.textContent = text || "";
+  status.classList.toggle("is-error", !!isError);
 }
 
-// Tamanho aproximado em pt-BR ("~6,9 MB"). O backend usa filesize_approx,
-// então o "~" deixa claro que é estimativa.
-function fmtSize(n) {
-  if (!n) return "—";
-  const mb = n / 1048576;
-  const s = mb >= 1000 ? `${fmtDecimal(mb / 1024, 2)} GB` : `${fmtDecimal(mb, 1)} MB`;
-  return `~${s}`;
+function showDownloadStatus(text, isError = false) {
+  const status = $("download-status");
+  status.textContent = text || "";
+  status.classList.toggle("is-error", !!isError);
 }
 
-// "20180124" → "24/01/2018". Formato cru do yt-dlp, ilegível na UI.
-function formatUploadDate(yyyymmdd) {
-  const m = String(yyyymmdd || "").match(/^(\d{4})(\d{2})(\d{2})$/);
-  if (!m) return "";
-  return `${m[3]}/${m[2]}/${m[1]}`;
-}
-
-// Views em pt-BR compacto: "6,1 mi de visualizações".
-function formatViews(views) {
-  const v = Number(views);
-  if (!Number.isFinite(v)) return "";
-  if (v >= 1000000) return `${fmtDecimal(v / 1000000, 1)} mi de visualizações`;
-  if (v >= 1000) return `${fmtDecimal(v / 1000, 1)} mil visualizações`;
-  if (v === 1) return "1 visualização";
-  return `${v.toLocaleString("pt-BR")} visualizações`;
-}
-
-// Normaliza o "detail" do FastAPI: string (4xx do dominio), lista de
-// objetos (422 de validacao) ou ausente (body nao-JSON) → sempre texto.
-function errorMessage(data) {
-  const detail = data && data.detail;
-  if (typeof detail === "string" && detail) return detail;
-  if (Array.isArray(detail)) {
-    const msgs = detail.map((item) => item && item.msg).filter(Boolean);
-    if (msgs.length) return msgs.join(" · ");
-  }
-  return "Falha ao buscar";
-}
+// Estado do download em andamento (frame oculto no desktop).
+let downloadSeq = 0;
+let downloadTimer = null;
+let downloadPending = false;
 
 // Hero centralizado → topo: o bloco inicial ocupa a altura da viewport
 // (texto + busca centralizados verticalmente); após a primeira busca ele
-// recolhe para o topo e o card aparece abaixo.
+// recolhe para o topo e o card aparece abaixo. O CSS governa min-height
+// e visibilidade via #hero:not([data-docked="1"]) / [data-docked="1"].
 function dockHero() {
   const hero = $("hero");
   if (!hero) return;
-  if (hero.dataset.docked === "1") return;
   hero.dataset.docked = "1";
-  hero.classList.remove("justify-center", "min-h-[calc(100vh-4rem)]");
-  hero.classList.add("justify-start");
+}
+
+// Volta o hero ao tamanho cheio (usado quando a busca falha e não há card).
+function undockHero() {
+  const hero = $("hero");
+  if (!hero) return;
+  delete hero.dataset.docked;
+}
+
+// Alterna o card de resultado entre skeleton (carregando) e conteúdo real.
+function setResultLoading(loading) {
+  const result = $("result");
+  const skeleton = $("result-skeleton");
+  const content = $("result-content");
+  if (!result || !skeleton || !content) return;
+  if (loading) {
+    result.classList.remove("hidden");
+    result.setAttribute("aria-busy", "true");
+  } else {
+    result.removeAttribute("aria-busy");
+  }
+  skeleton.classList.toggle("hidden", !loading);
+  content.classList.toggle("hidden", loading);
+}
+
+// Invalida qualquer download pendente (seq/timer) e restaura o botão.
+// Não remove o iframe #dl-frame: removê-lo pode abortar o download em curso.
+function resetDownloadUi() {
+  downloadSeq += 1;
+  if (downloadTimer) {
+    clearTimeout(downloadTimer);
+    downloadTimer = null;
+  }
+  downloadPending = false;
+  const btn = $("download-btn");
+  if (btn) {
+    btn.removeAttribute("aria-busy");
+    btn.textContent = "Baixar";
+  }
+}
+
+function hideResult() {
+  setResultLoading(false);
+  resetDownloadUi();
+  $("result").classList.add("hidden");
+}
+
+// Busca /api/info e devolve o JSON validado. Erros de rede, HTTP e payload
+// inválido viram Error com mensagem pronta para exibir na UI.
+async function requestInfo(raw) {
+  let r;
+  try {
+    r = await fetch(`/api/info?url=${encodeURIComponent(raw)}`);
+  } catch (e) {
+    throw new Error("Sem conexão com o servidor. Verifique se o app está rodando e tente novamente.");
+  }
+  const data = await r.json().catch(() => null);
+  if (!r.ok) {
+    const err = new Error(errorMessage(data));
+    err.status = r.status;
+    err.retryAfter = r.headers && typeof r.headers.get === "function" ? r.headers.get("Retry-After") : null;
+    throw err;
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("Resposta inválida do servidor. Tente novamente.");
+  }
+  return data;
 }
 
 async function fetchInfo() {
   // Guard de concorrência: evita dois fetches simultâneos (Enter repetido)
   // enquanto o primeiro request ainda está em andamento.
-  if ($("fetch-btn").disabled) return;
-  const url = $("url-input").value.trim();
-  $("status").textContent = "";
-  $("result").classList.add("hidden");
-  if (!url) { $("status").textContent = "Cole um link do YouTube."; return; }
+  const btn = $("fetch-btn");
+  if (btn.disabled) return;
+  const input = $("url-input");
+  const raw = normalizeYouTubeUrl(input.value);
+  if (raw !== input.value) input.value = raw;
+
+  // Validação antes de esconder o resultado anterior ou limpar o status.
+  if (!raw) {
+    showStatus("Cole um link do YouTube.", true);
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+  if (!isYouTubeUrl(raw)) {
+    showStatus("Esse link não parece ser do YouTube. Cole um endereço youtube.com ou youtu.be.", true);
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+    return;
+  }
+
   dockHero();
-  $("fetch-btn").disabled = true;
-  $("status").textContent = "Buscando infos...";
+  setResultLoading(true);
+  input.removeAttribute("aria-invalid");
+
+  const defaultLabel = "Buscar";
+  btn.disabled = true;
+  btn.setAttribute("aria-busy", "true");
+  btn.textContent = "Buscando…";
+  showStatus("Buscando informações…");
+
   try {
-    const r = await fetch(`/api/info?url=${encodeURIComponent(url)}`);
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(errorMessage(data));
-    render(data, url);
-    $("status").textContent = "";
+    const data = await requestInfo(raw);
+    showStatus("");
+    input.removeAttribute("aria-invalid");
+    try {
+      render(data, raw);
+    } catch (e) {
+      console.error(e);
+      hideResult();
+      undockHero();
+      showStatus("Não foi possível exibir o resultado. Tente novamente.", true);
+      return;
+    }
   } catch (e) {
-    $("status").textContent = e.message;
+    hideResult();
+    undockHero();
+    if (e && e.status === 429 && e.retryAfter) {
+      showStatus(`Muitas requisições. Tente novamente em ${e.retryAfter} s.`, true);
+      input.focus();
+      return;
+    }
+    showStatus((e && e.message) || "Não foi possível buscar as informações. Tente novamente.", true);
+    input.focus();
   } finally {
-    $("fetch-btn").disabled = false;
+    btn.disabled = false;
+    btn.removeAttribute("aria-busy");
+    btn.textContent = defaultLabel;
   }
 }
 
@@ -83,57 +177,6 @@ async function fetchInfo() {
 let cachedFormats = [];
 let cachedUrl = "";
 let currentType = "video";
-
-// Altura em px a partir de "1920x1080", "1280×720" ou "720p". Sem altura → -1.
-function parseHeight(res) {
-  if (!res) return -1;
-  const wh = String(res).match(/(\d+)\s*[x×]\s*(\d+)/);
-  if (wh) return parseInt(wh[2], 10);
-  const p = String(res).match(/(\d+)\s*p/i);
-  if (p) return parseInt(p[1], 10);
-  return -1;
-}
-
-// Melhor qualidade primeiro: vídeo por altura desc, áudio por bitrate desc.
-// Sem tamanho/bitrate conhecido vai para o fim, nunca para o topo.
-function sortByQuality(a, b) {
-  if (currentType === "video") {
-    const dh = parseHeight(b.resolution) - parseHeight(a.resolution);
-    if (dh !== 0) return dh;
-  } else {
-    const da = (b.abr || -1) - (a.abr || -1);
-    if (da !== 0) return da;
-  }
-  return (b.filesize || -1) - (a.filesize || -1);
-}
-
-function videoQualityName(f) {
-  const h = parseHeight(f.resolution);
-  if (h === 2160) return "2160p 4K";
-  if (h === 1440) return "1440p QHD";
-  if (h === 1080) return "1080p Full HD";
-  if (h === 720) return "720p HD";
-  if (h > 0) return `${h}p`;
-  return f.resolution || "?";
-}
-
-function audioTierLabel(abr) {
-  const v = Number(abr) || 0;
-  if (v >= 120) return "Alta";
-  if (v >= 60) return "Média";
-  return "Baixa";
-}
-
-function qualityLabel(f) {
-  if (currentType === "video") {
-    return `${videoQualityName(f)} • ${f.ext} • ${fmtSize(f.filesize)}`;
-  }
-  // O backend transcodifica todo áudio para MP3 via ffmpeg
-  // (yt-dlp ignora --extract-audio com saída em stdout), então o
-  // rótulo mostra a faixa agrupada — o formato que chega no download.
-  // Agrupamento aprovado: Alta/Média/Baixa (1 por faixa, sem-info oculto).
-  return `${audioTierLabel(f.abr)} • MP3 • ${fmtSize(f.filesize)}`;
-}
 
 // Tipo escolhido no select ("audio" ou "video"), normalizado.
 function selectedType() {
@@ -150,24 +193,41 @@ function addOption(select, value, label) {
   select.appendChild(opt);
 }
 
+// Mostra o selo de recomendada só quando a primeira opção (melhor
+// qualidade) está selecionada; esconde quando o usuário escolhe outra faixa.
+function syncQualityBadge() {
+  const select = $("quality-select");
+  const badge = $("quality-badge");
+  if (!badge) return;
+  badge.classList.toggle("hidden", !(select.value && select.selectedIndex === 0));
+}
+
 // Preenche o select único de qualidade com os formatos do tipo atual,
 // ordenados da melhor para a pior qualidade.
 function fillQuality() {
   const select = $("quality-select");
+  const btn = $("download-btn");
+  const hint = $("quality-hint");
   select.innerHTML = "";
   const items = cachedFormats
     .filter((f) => (currentType === "video" ? f.kind === "video" && f.ext === "mp4" : f.kind === "audio"))
-    .sort(sortByQuality);
+    .sort((a, b) => sortByQuality(a, b, currentType));
+  btn.disabled = !items.length || downloadPending;
   if (!items.length) {
     addOption(select, "", currentType === "video" ? "Sem vídeo MP4" : "Sem áudio");
     select.disabled = true;
+    hint.textContent = currentType === "video"
+      ? "Nenhum MP4 disponível para este vídeo — tente Áudio (MP3)."
+      : "Nenhum áudio disponível — tente Vídeo.";
   } else {
     select.disabled = false;
     items.forEach((item, i) => {
-      // Primeira opção = melhor qualidade → marcada como recomendada.
-      addOption(select, item.format_id, qualityLabel(item) + (i === 0 ? " ★ Recomendada" : ""));
+      // Primeira opção = melhor qualidade → estrela no início do rótulo.
+      addOption(select, item.format_id, (i === 0 ? "★ " : "") + qualityLabel(item, currentType));
     });
+    hint.textContent = QUALITY_HINT_DEFAULT;
   }
+  syncQualityBadge();
 }
 
 // Badge de estatística no padrão do Design System (section 3 — Badges):
@@ -176,9 +236,18 @@ function fillQuality() {
 function statItem(icon, text, accent = false) {
   const span = document.createElement("span");
   span.className = accent
-    ? "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-[#ff005e]/20 bg-[#ff005e]/5 text-xs font-medium text-[#ff005e] min-w-0 max-w-full"
+    ? "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-[#ff005e]/20 bg-[#ff005e]/5 text-xs font-medium text-[#be123c] dark:text-[#ff005e] min-w-0 max-w-full"
     : "inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-neutral-200 dark:border-white/10 bg-white dark:bg-neutral-900 text-xs font-medium text-neutral-700 dark:text-neutral-300 min-w-0 max-w-full";
-  span.innerHTML = `<span class="iconify ${accent ? "" : "text-[#ff005e] "}shrink-0" data-icon="${icon}" data-width="14"></span>`;
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("width", "14");
+  svg.setAttribute("height", "14");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", `${accent ? "" : "text-[#be123c] dark:text-[#ff005e] "}shrink-0`);
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#${icon}`);
+  svg.appendChild(use);
+  span.appendChild(svg);
   const t = document.createElement("span");
   t.className = "min-w-0 break-words";
   t.textContent = text;
@@ -192,44 +261,148 @@ function renderMeta(info) {
   const meta = $("meta");
   meta.innerHTML = "";
   meta.className = "mt-3 flex flex-wrap gap-2";
-  if (info.channel && info.channel !== "—") meta.appendChild(statItem("lucide:user", info.channel, true));
-  if (info.duration_str) meta.appendChild(statItem("lucide:clock", info.duration_str));
+  if (info.channel && info.channel !== "—") meta.appendChild(statItem("i-user", info.channel, true));
+  if (info.duration_str) meta.appendChild(statItem("i-clock", info.duration_str));
   const views = formatViews(info.views);
-  if (views) meta.appendChild(statItem("lucide:eye", views));
+  if (views) meta.appendChild(statItem("i-eye", views));
   const date = formatUploadDate(info.upload_date);
-  if (date) meta.appendChild(statItem("lucide:calendar", date));
+  if (date) meta.appendChild(statItem("i-calendar", date));
 }
 
 function render(info, url) {
+  resetDownloadUi();
   dockHero();
+  setResultLoading(false);
+  showDownloadStatus("");
   const thumb = $("thumb");
+  const fallback = $("thumb-fallback");
+  thumb.classList.remove("hidden");
+  fallback.classList.add("hidden");
+  const videoTitle = info.title || "";
+  thumb.alt = videoTitle ? "Miniatura: " + videoTitle : "Miniatura do vídeo";
+  const showFallback = () => {
+    thumb.classList.add("hidden");
+    fallback.classList.remove("hidden");
+  };
   // I2: só https (defesa em profundidade; resto já usa textContent).
-  if (/^https:/.test(info.thumbnail || "")) thumb.src = info.thumbnail;
-  else thumb.removeAttribute("src");
-  $("title").textContent = info.title || "";
+  if (/^https:/.test(info.thumbnail || "")) {
+    thumb.onerror = showFallback;
+    thumb.src = info.thumbnail;
+  } else {
+    thumb.onerror = null;
+    thumb.removeAttribute("src");
+    showFallback();
+  }
+  $("title").textContent = videoTitle;
   renderMeta(info);
   cachedFormats = info.formats || [];
   cachedUrl = url;
   currentType = selectedType();
   fillQuality();
 
-  $("download-btn").onclick = () => {
-    const format_id = $("quality-select").value;
-    if (!format_id) return;
-    const audioOnly = currentType === "audio";
-    window.location.href = `/api/download?url=${encodeURIComponent(cachedUrl)}&format_id=${encodeURIComponent(format_id)}&audio_only=${audioOnly}`;
-  };
+  $("download-btn").onclick = startDownload;
   $("result").classList.remove("hidden");
+
+  const heading = $("title");
+  heading.setAttribute("tabindex", "-1");
+  const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  $("result").scrollIntoView({ behavior: reduce ? "auto" : "smooth", block: "start" });
+  heading.focus({ preventScroll: true });
 }
+
+function startDownload() {
+  const btn = $("download-btn");
+  const formatId = $("quality-select").value;
+  if (!formatId || btn.disabled) return;
+  downloadPending = true;
+  const audioOnly = currentType === "audio";
+  const url = `/api/download?url=${encodeURIComponent(cachedUrl)}&format_id=${encodeURIComponent(formatId)}&audio_only=${audioOnly}`;
+
+  showDownloadStatus("");
+  const seq = ++downloadSeq;
+  if (downloadTimer) {
+    clearTimeout(downloadTimer);
+    downloadTimer = null;
+  }
+  btn.disabled = true;
+  btn.setAttribute("aria-busy", "true");
+  btn.textContent = "Preparando download…";
+
+  function finish(fromLoad) {
+    if (seq !== downloadSeq) return;
+    if (downloadTimer) {
+      clearTimeout(downloadTimer);
+      downloadTimer = null;
+    }
+    downloadPending = false;
+    const b = $("download-btn");
+    b.disabled = !$("quality-select").value;
+    b.removeAttribute("aria-busy");
+    b.textContent = "Baixar";
+    if (!fromLoad) {
+      showDownloadStatus("Download solicitado — acompanhe a barra de downloads do navegador.");
+    }
+  }
+
+  const coarse = window.matchMedia("(pointer: coarse)").matches;
+  if (coarse) {
+    // Toque: nova aba dispara o download sem tirar a UI da tela.
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    downloadTimer = setTimeout(() => finish(false), 1500);
+    return;
+  }
+
+  // Desktop: iframe oculto same-origin. Erros JSON viram status na própria UI;
+  // o arquivo (Content-Disposition: attachment) baixa sem navegar.
+  const old = document.getElementById("dl-frame");
+  if (old) old.remove();
+  const frame = document.createElement("iframe");
+  frame.id = "dl-frame";
+  frame.name = "dl-frame";
+  frame.hidden = true;
+  frame.setAttribute("aria-hidden", "true");
+  frame.onload = () => {
+    let payload = "";
+    try {
+      const doc = frame.contentDocument;
+      payload = (doc && doc.body && doc.body.innerText) || "";
+    } catch (e) {
+      payload = "";
+    }
+    payload = payload.trim();
+    if (payload) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(payload);
+      } catch (e) {
+        parsed = null;
+      }
+      showDownloadStatus(errorMessage(parsed, "Não foi possível iniciar o download. Tente novamente."), true);
+    }
+    finish(true);
+  };
+  frame.src = url;
+  document.body.appendChild(frame);
+  // Attachment bem-sucedido não dispara onload no iframe; restaura o botão
+  // (8 s) sem remover o frame (removê-lo pode abortar o download em
+  // andamento). Erros que chegarem depois ainda aparecem no status.
+  downloadTimer = setTimeout(() => finish(false), 8000);
+}
+
+$("search-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  fetchInfo();
+});
 
 $("type-select").addEventListener("change", () => {
   currentType = selectedType();
   fillQuality();
 });
 
-$("fetch-btn").onclick = fetchInfo;
-$("url-input").addEventListener("keydown", (e) => {
-  if (e.key !== "Enter") return;
-  if ($("fetch-btn").disabled) return;
-  fetchInfo();
-});
+$("quality-select").addEventListener("change", syncQualityBadge);

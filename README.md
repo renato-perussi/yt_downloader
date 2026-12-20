@@ -42,9 +42,10 @@ Página web local para colar um link do YouTube, ver detalhes (thumbnail, canal,
 - 🔍 **Busca por link** com thumbnail, título, canal, duração, views e data de publicação (em pt-BR)
 - 🎬 **Vídeo MP4** com qualidades agrupadas por resolução (melhor → pior, 1 por resolução)
 - 🎵 **Áudio MP3** (transcode via ffmpeg) em faixas Alta / Média / Baixa por bitrate
-- 🏷️ Tamanhos estimados (`~`) e badge **★ Recomendada** na melhor opção
+- 🏷️ Selo **★ Recomendada** ao lado do label **Qualidade** e hint `~ = tamanho aproximado` no seletor
 - 📱 **Responsivo**: layout empilhado no mobile, sem zoom automático do iOS, alvos de toque de 48px
-- 🌗 Tema claro/escuro com persistência
+- ⏳ **Skeleton de carregamento** no card enquanto a busca acontece (em erro, o hero volta ao estado inicial e mostra a mensagem)
+- 🌗 Tema claro/escuro: segue a preferência do sistema na 1ª visita e salva a escolha ao alternar
 - 🛡️ **Anti-bloqueio leve**: cache em memória (15 min), extração única, retry com backoff + jitter, rate-limit por IP
 
 ## Tecnologias
@@ -52,14 +53,15 @@ Página web local para colar um link do YouTube, ver detalhes (thumbnail, canal,
 | Camada | Stack |
 |---|---|
 | Backend | FastAPI (async), yt-dlp, ffmpeg (pipe, sem arquivo temporário) |
-| Frontend | HTML + Tailwind (CDN), vanilla JS, Lucide/Iconify |
+| Frontend | HTML + Tailwind CSS pré-compilado (`static/tailwind.css`), vanilla JS (`app-core.js` UMD + `app.js`), ícones Lucide inline (sprite em `index.html`), fonte Inter self-hosted (`static/fonts/`), `theme.js` |
 | Infra | Docker (`python:3.12-slim`), `USER app`, `HEALTHCHECK` |
-| Qualidade | pytest, ruff |
+| Qualidade | pytest, ruff, `node --check` e testes JS em Node |
 
 ## Pré-requisitos
 
 - Python 3.12 **ou** Docker
 - ffmpeg (só no modo local: `sudo apt install ffmpeg` / `brew install ffmpeg`)
+- Node.js 18+ e npm (só para desenvolvimento do frontend: rebuild do CSS e testes JS; não é necessário para rodar o app nem a imagem Docker)
 
 ## Como executar
 
@@ -84,12 +86,31 @@ docker run -d --network host yt-downloader
 
 Abrir http://localhost:8000
 
+### Build do frontend (CSS)
+
+`static/tailwind.css` e `static/fonts/` são artefatos versionados (commitados no repositório): o runtime não compila Tailwind nem baixa fontes de CDN. Ao adicionar ou alterar classes Tailwind no HTML/JS, regenere `static/tailwind.css` e commite o diff; ao atualizar os woff2 em `static/fonts/`, commite também os arquivos e o `OFL.txt` correspondente.
+
+Build reproduzível com a versão exata fixada em `package-lock.json` (`tailwindcss@3.4.17`):
+
+```bash
+npm ci
+npm run build:css
+```
+
+Sem Node/npm no ambiente, use o fallback:
+
+```bash
+npx --yes tailwindcss@3.4.17 -c tailwind.config.js -i tailwind.input.css -o static/tailwind.css --minify
+```
+
+`node_modules/` fica fora do Git (`.gitignore`) e do contexto Docker (`.dockerignore`).
+
 ## Como usar
 
 1. Cole o link do vídeo no campo de busca e clique **Buscar**
 2. Confira thumbnail, título e badges (canal, duração, views, data)
 3. Escolha o **Tipo** (Vídeo ou Áudio MP3) e a **Qualidade**
-4. Clique **Download** — o arquivo baixa direto no PC
+4. Clique **Baixar** — o arquivo baixa direto no PC, sem sair da página
 
 ## API
 
@@ -124,21 +145,40 @@ Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`). Depois do prim
 │   ├── main.py        # FastAPI: /api/info, /api/download, /health, rate-limit, CSP
 │   └── yt.py          # yt-dlp: extração, cache TTL, retry/backoff, agrupamento
 ├── static/
-│   ├── index.html     # UI (FormFlow)
+│   ├── index.html     # UI (FormFlow) + sprite SVG dos ícones Lucide
+│   ├── app-core.js    # helpers puros UMD (testáveis em Node)
+│   ├── theme.js       # tema inicial pelo sistema + toggle persistido
 │   ├── app.js         # fetch/render, ordenação melhor→pior, badges, dockHero
-│   └── styles.css     # tokens do design system + responsivo
+│   ├── tailwind.css   # Tailwind pré-compilado (gerado; não editar à mão)
+│   ├── fonts/         # Inter self-hosted (woff2 variável: latin/latin-ext) + OFL.txt
+│   └── styles.css     # @font-face + tokens do design system + responsivo
+├── tailwind.config.js  # config do build do Tailwind (content: static/**, darkMode: class)
+├── tailwind.input.css  # entrada do build (@tailwind base/components/utilities)
+├── package.json        # build do frontend: script build:css + tailwindcss@3.4.17
+├── package-lock.json   # lockfile do build do frontend (usado por npm ci)
 ├── tests/
 │   ├── conftest.py      # fixtures compartilhadas (modo testing, rate-limit, cache)
-│   └── test_*.py        # pytest: API, download, antiblock, yt-dlp, frontend, saúde
+│   ├── helpers.py       # helpers de apoio aos testes
+│   ├── test_api.py      # API: /api/info, /api/download, status codes
+│   ├── test_antiblock.py  # detecção de anti-bot do YouTube
+│   ├── test_cache.py      # cache TTL + bounded + deepcopy
+│   ├── test_config.py     # configuração da app
+│   ├── test_frontend.py   # contratos de UI (HTML/CSS/JS, CSP)
+│   ├── test_frontend_js.py # comportamento JS em Node (helpers de app-core.js)
+│   ├── test_rate_limit.py # rate-limit por IP e semáforo de downloads
+│   └── test_yt.py         # yt-dlp: extração, retry/backoff, agrupamento
 ├── design_system/       # design-system.html: referência visual (fora da imagem Docker)
 ├── docs/screenshots/    # prints usados neste README (fora da imagem Docker)
 ├── Dockerfile           # python:3.12-slim + ffmpeg, USER app, HEALTHCHECK
-├── .dockerignore        # contexto enxuto: exclui .venv, tests, docs, design_system, caches
+├── .dockerignore        # contexto enxuto: exclui .venv, node_modules, tests, docs, design_system, caches
 ├── requirements.txt     # runtime: FastAPI, uvicorn, yt-dlp
 ├── requirements_dev.txt # -r requirements.txt + ruff, pytest, httpx
 ├── pyproject.toml       # deps do projeto + ruff + pytest
-└── LICENSE              # MIT
+├── THIRD_PARTY_NOTICES.md # licenças de terceiros (Inter OFL 1.1, Lucide ISC)
+└── LICENSE               # MIT
 ```
+
+O frontend não usa CDNs em runtime: Tailwind, fonte e ícones são locais. Para regenerar o CSS após mudar classes, veja [Build do frontend (CSS)](#build-do-frontend-css).
 
 ## Testes e qualidade
 
@@ -146,7 +186,11 @@ Respostas de erro seguem o padrão FastAPI (`{"detail": "..."}`). Depois do prim
 .venv/bin/python -m pytest -q
 .venv/bin/ruff check .
 .venv/bin/ruff format --check .
+# sintaxe dos JS (--check valida um arquivo por vez, por isso o loop)
+for f in static/app-core.js static/app.js static/theme.js; do node --check "$f"; done
 ```
+
+A suíte `pytest` inclui os contratos de UI em `tests/test_frontend.py` (HTML/CSS/JS estáticos, CSP) e os testes de comportamento JS em `tests/test_frontend_js.py`, que executam os helpers de `static/app-core.js` no Node (requer Node.js 18+ no ambiente).
 
 Auditoria de código própria com veredito **PASS** antes de cada merge na branch.
 
@@ -155,7 +199,7 @@ Auditoria de código própria com veredito **PASS** antes de cada merge na branc
 - Validação de hostname (só domínios YouTube), erros genéricos (sem vazar stack)
 - Cache bounded (500 entradas + TTL + deepcopy), rate-limit por IP com teto de chaves
 - Semáforo de 3 downloads simultâneos (`503` + `Retry-After` quando lotado)
-- Headers de segurança incluindo CSP; sem cookies e sem conta — nada sai do seu PC além da consulta ao YouTube
+- Headers de segurança incluindo CSP estrita (`default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' https: data:; connect-src 'self'; base-uri 'self'; form-action 'self'; object-src 'none'; frame-ancestors 'self'`), sem `'unsafe-inline'` e sem hosts CDN; sem cookies e sem conta — nada sai do seu PC além da consulta ao YouTube
 
 ## Limitações
 
@@ -171,5 +215,10 @@ Auditoria de código própria com veredito **PASS** antes de cada merge na branc
 Projeto educacional para portfólio, focado em API assíncrona com FastAPI, streaming sob demanda e separação em camadas (web + serviço).
 
 Distribuído sob a [Licença MIT](LICENSE).
+
+### Licenças de terceiros
+
+- **Inter** (fonte): © Rasmus Andersson / The Inter Project Authors, SIL Open Font License 1.1 — texto completo em [`static/fonts/OFL.txt`](static/fonts/OFL.txt)
+- **Lucide** (ícones): © Lucide Contributors, ISC (ícones derivados do Feather permanecem MIT) — ver [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
 
 > ⚠️ Respeite os Termos de Serviço do YouTube e os direitos autorais. O uso indevido é responsabilidade do usuário final.
